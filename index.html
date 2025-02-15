@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Wing Morph Monitor</title>
+</head>
+<body>
+<h1>Wing Morph Monitor</h1>
+
+<p>
+Wing type:
+<select id="wing"></select>
+<button onclick="setWing()">Set</button>
+<button onclick="retrain()">Retrain</button>
+</p>
+
+<p id="status">Waiting for data...</p>
+
+<h3>Orientation (degrees)</h3>
+<p>Red = roll, green = pitch, blue = yaw. Thin gray = raw roll before filtering.</p>
+<canvas id="orient" width="800" height="260" style="border:1px solid black"></canvas>
+
+<h3>Servo angles (degrees)</h3>
+<p>Red = rudder, green = elevator, blue = aileron, black = wing morph.</p>
+<canvas id="servo" width="800" height="260" style="border:1px solid black"></canvas>
+
+<h3>Latest values</h3>
+<table border="1" cellpadding="4">
+<tr><th></th><th>Roll</th><th>Pitch</th><th>Yaw</th></tr>
+<tr><td>First</td><td id="f0"></td><td id="f1"></td><td id="f2"></td></tr>
+<tr><td>Raw</td><td id="r0"></td><td id="r1"></td><td id="r2"></td></tr>
+<tr><td>Filtered</td><td id="l0"></td><td id="l1"></td><td id="l2"></td></tr>
+</table>
+<br>
+<table border="1" cellpadding="4">
+<tr><th>Rudder</th><th>Elevator</th><th>Aileron</th><th>Morph</th><th>Lift coeff.</th><th>Drag coeff.</th><th>Recovery (s)</th></tr>
+<tr>
+<td id="s0"></td><td id="s1"></td><td id="s2"></td><td id="s3"></td>
+<td id="cl"></td><td id="cd"></td><td id="rec"></td>
+</tr>
+</table>
+
+<h3>Wing comparison (25 degree disturbance)</h3>
+<table border="1" cellpadding="4" id="compare"></table>
+
+<script>
+var AXES = ["roll", "pitch", "yaw"];
+var SERVOS = ["rudder", "elevator", "aileron", "morph"];
+
+function draw(id, series, colors, lo, hi, mid, widths) {
+  var c = document.getElementById(id);
+  var g = c.getContext("2d");
+  var w = c.width;
+  var h = c.height;
+  g.clearRect(0, 0, w, h);
+  function y(v) { return h - (v - lo) / (hi - lo) * h; }
+  g.strokeStyle = "#999999";
+  g.lineWidth = 1;
+  g.beginPath();
+  g.moveTo(0, y(mid));
+  g.lineTo(w, y(mid));
+  g.stroke();
+  g.fillStyle = "black";
+  g.fillText(hi, 3, 10);
+  g.fillText(lo, 3, h - 3);
+  g.fillText(mid, 3, y(mid) - 3);
+  for (var s = 0; s < series.length; s++) {
+    var data = series[s];
+    if (data.length < 2) continue;
+    g.strokeStyle = colors[s];
+    g.lineWidth = widths[s];
+    g.beginPath();
+    for (var i = 0; i < data.length; i++) {
+      var x = i / (data.length - 1) * w;
+      if (i == 0) g.moveTo(x, y(data[i])); else g.lineTo(x, y(data[i]));
+    }
+    g.stroke();
+  }
+}
+
+function pick(list, group, key) {
+  return list.map(function (r) { return r[group][key]; });
+}
+
+function fmt(v, d) {
+  return (v === null || v === undefined) ? "-" : v.toFixed(d);
+}
+
+function refresh() {
+  fetch("/history").then(function (r) { return r.json(); }).then(function (list) {
+    if (list.length == 0) return;
+    draw("orient",
+      [pick(list, "raw", "roll"), pick(list, "filtered", "roll"), pick(list, "filtered", "pitch"), pick(list, "filtered", "yaw")],
+      ["#bbbbbb", "red", "green", "blue"], -45, 45, 0, [1, 2, 2, 2]);
+    draw("servo",
+      SERVOS.map(function (n) { return pick(list, "servo_angles", n); }),
+      ["red", "green", "blue", "black"], 20, 160, 90, [2, 2, 2, 2]);
+    var last = list[list.length - 1];
+    for (var i = 0; i < 3; i++) {
+      document.getElementById("r" + i).textContent = fmt(last.raw[AXES[i]], 2);
+      document.getElementById("l" + i).textContent = fmt(last.filtered[AXES[i]], 2);
+    }
+    for (var j = 0; j < 4; j++) {
+      document.getElementById("s" + j).textContent = fmt(last.servo_angles[SERVOS[j]], 1);
+    }
+    document.getElementById("cl").textContent = fmt(last.lift_coefficient, 3);
+    document.getElementById("cd").textContent = fmt(last.drag_coefficient, 4);
+    document.getElementById("rec").textContent = fmt(last.estimated_recovery_s, 2);
+  });
+  fetch("/state").then(function (r) { return r.json(); }).then(function (s) {
+    document.getElementById("status").textContent =
+      "Wing: " + s.wing + " | Samples: " + s.samples + " | Model refinements: " + s.refinements +
+      " | Cross-validation MSE: " + fmt(s.cv_mse, 5);
+    for (var i = 0; i < 3; i++) {
+      document.getElementById("f" + i).textContent = fmt(s.first_values[AXES[i]], 2);
+    }
+    var select = document.getElementById("wing");
+    if (document.activeElement !== select && select.options.length > 0) {
+      select.value = s.wing;
+    }
+  });
+}
+
+function loadCompare() {
+  fetch("/compare?disturbance=25").then(function (r) { return r.json(); }).then(function (t) {
+    var names = Object.keys(t);
+    var select = document.getElementById("wing");
+    if (select.options.length == 0) {
+      names.forEach(function (n) {
+        var o = document.createElement("option");
+        o.value = n;
+        o.textContent = n;
+        select.appendChild(o);
+      });
+    }
+    var html = "<tr><th>Wing</th><th>Stability</th><th>Recovery (s)</th><th>Lift coeff.</th><th>Drag coeff.</th></tr>";
+    names.forEach(function (n) {
+      html += "<tr><td>" + n + "</td><td>" + fmt(t[n].stability, 2) + "</td><td>" + fmt(t[n].recovery_s, 2) +
+        "</td><td>" + fmt(t[n].lift_coefficient, 3) + "</td><td>" + fmt(t[n].drag_coefficient, 4) + "</td></tr>";
+    });
+    document.getElementById("compare").innerHTML = html;
+  });
+}
+
+function setWing() {
+  var type = document.getElementById("wing").value;
+  fetch("/wing", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type: type })
+  });
+}
+
+function retrain() {
+  document.getElementById("status").textContent = "Retraining...";
+  fetch("/retrain", { method: "POST" });
+}
+
+loadCompare();
+refresh();
+setInterval(refresh, 500);
+</script>
+</body>
+</html>
